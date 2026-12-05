@@ -189,7 +189,7 @@ def export_formats():
             "_openvino_model",
             True,
             False,
-            ["batch", "data", "dynamic", "quantize", "nms", "fraction"],
+            ["batch", "data", "dynamic", "dynamo", "quantize", "nms", "fraction"],
             "base",
         ],
         [
@@ -1385,6 +1385,7 @@ class Exporter:
             model=NMSModel(self.model, self.args) if self.args.nms else self.model,
             im=self.im,
             dynamic=self.args.dynamic,
+            dynamo=self.args.dynamo,
             quantize=self.args.quantize,
             calibration_dataset=calibration_dataset,
             device=self.args.device,
@@ -2105,13 +2106,20 @@ class NMSModel(torch.nn.Module):
         pred = pred.transpose(-1, -2)  # shape(1,84,6300) to shape(1,6300,84)
         extra_shape = pred.shape[-1] - (4 + len(self.model.names))  # extras from Segment, OBB, Pose
         if self.args.dynamic and self.args.batch > 1:  # batch size needs to always be same due to loop unroll
-            pad = pred.new_zeros((self.args.batch - torch._shape_as_tensor(pred)[0]).clamp(min=0), *pred.shape[1:])
+            batch_size = (
+                torch.scalar_tensor(bs, dtype=torch.int64, device=pred.device)
+                if torch.compiler.is_compiling()
+                else torch._shape_as_tensor(pred)[0]
+            )
+            # Tensor-valued padding avoids specializing the empty padding of the example batch.
+            pad = pred.new_zeros((self.args.batch - batch_size).clamp(min=0), *pred.shape[1:])
             pred = torch.cat((pred, pad))
         boxes, scores, extras = pred.split([4, len(self.model.names), extra_shape], dim=2)
         scores, classes = scores.max(dim=-1)
         # (N, max_det, 4 coords + 1 class score + 1 class label + extra_shape).
         out = pred.new_zeros(pred.shape[0], self.args.max_det, boxes.shape[-1] + 2 + extra_shape)
-        for i in range(bs):
+        batch = self.args.batch if self.args.dynamic and torch.compiler.is_compiling() else bs
+        for i in range(batch):
             box, cls, score, extra = boxes[i], classes[i], scores[i], extras[i]
             mask = score > self.args.conf
             if self.args.format in {"coreml", "mlmodel"} or (self.args.format == "onnx" and self.obb):
@@ -2124,7 +2132,12 @@ class NMSModel(torch.nn.Module):
             # `8.0` is the minimum value for correct obb NMS; a float so OpenVINO on ARM CPUs adds the offset in float
             multiplier = 8.0 if self.obb else 1 / max(len(self.model.names), 1)
             # Normalize boxes for NMS since large values for class offset causes issue with int8 quantization
-            nmsbox = multiplier * (nmsbox / torch._shape_as_tensor(x)[2:].max().to(nmsbox.dtype))
+            normalizer = (
+                torch.sym_max(x.shape[2], x.shape[3])
+                if torch.compiler.is_compiling()
+                else torch._shape_as_tensor(x)[2:].max().to(nmsbox.dtype)
+            )
+            nmsbox = multiplier * (nmsbox / normalizer)
             if not self.args.agnostic_nms:  # class-wise NMS
                 end = 2 if self.obb else 4
                 # fully explicit expansion otherwise reshape error
